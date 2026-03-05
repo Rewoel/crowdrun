@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Crowd Runner 3D Clash</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@800;900&display=swap" rel="stylesheet">
+    <style>
+        body, html {
+            margin: 0; padding: 0; width: 100%; height: 100%;
+            overflow: hidden; font-family: 'Nunito', sans-serif;
+            background-color: #7dd3fc; user-select: none; -webkit-user-select: none;
+        }
+        #game-container { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+        #gameCanvas { display: block; width: 100%; height: 100%; touch-action: none; }
+        .ui-layer {
+            position: absolute; inset: 0; pointer-events: none;
+            display: flex; flex-direction: column; justify-content: center; align-items: center; z-index: 10;
+        }
+        .screen {
+            background: rgba(255, 255, 255, 0.95); padding: 2.5rem; border-radius: 2rem;
+            box-shadow: 0 15px 40px rgba(0,0,0,0.2); text-align: center;
+            pointer-events: auto; transition: all 0.3s;
+        }
+        .hidden { opacity: 0; pointer-events: none; transform: scale(0.8); }
+        h1 { color: #0284c7; font-size: 3rem; margin-bottom: 0.5rem; text-transform: uppercase; }
+        p { color: #475569; font-size: 1.2rem; margin-bottom: 2rem; font-weight: 800; }
+        .btn {
+            background: #0ea5e9; color: white; border: none; padding: 1rem 3.5rem;
+            font-size: 1.6rem; font-weight: 900; border-radius: 50px; cursor: pointer;
+            box-shadow: 0 6px 0 #0284c7; text-transform: uppercase; transition: transform 0.1s;
+        }
+        .btn:active { transform: translateY(4px); box-shadow: 0 2px 0 #0284c7; }
+        .btn-red { background: #ef4444; box-shadow: 0 6px 0 #b91c1c; }
+        #count-bubble {
+            position: absolute; background: #0ea5e9; color: white; font-size: 1.4rem;
+            font-weight: 900; padding: 0.2rem 0.8rem; border-radius: 12px;
+            transform: translate(-50%, -100%); margin-top: -30px;
+            pointer-events: none; z-index: 5;
+        }
+        #level-hud {
+            position: absolute; top: 40px; left: 50%; transform: translateX(-50%);
+            background: rgba(255,255,255,0.9); padding: 0.6rem 2.5rem;
+            border-radius: 50px; font-size: 1.6rem; font-weight: 900; color: #0f172a;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.1); z-index: 5;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="game-container">
+        <canvas id="gameCanvas"></canvas>
+        <div id="count-bubble" class="hidden">1</div>
+        <div id="level-hud" class="hidden">LEVEL 1</div>
+        <div class="ui-layer" id="ui-layer">
+            <div id="menu-screen" class="screen">
+                <h1>CROWD CLASH</h1>
+                <p>Überlebe die Ränder.<br>Besiege die rote Armee!</p>
+                <button class="btn" onclick="startGame()">Start</button>
+            </div>
+            <div id="game-over-screen" class="screen hidden">
+                <h1 style="color: #ef4444;">VERLOREN</h1>
+                <p>Deine Crowd wurde besiegt.</p>
+                <button class="btn btn-red" onclick="resetGame()">Neustart</button>
+            </div>
+            <div id="win-screen" class="screen hidden">
+                <h1 style="color: #22c55e;">SIEG!</h1>
+                <p id="win-text">Level geschafft!</p>
+                <button class="btn" onclick="nextLevel()">Weiter</button>
+            </div>
+        </div>
+    </div>
+
+<script>
+// --- AUDIO (Native Web Audio) ---
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+function playTone(freq, duration, vol, type='sine') {
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+    gain.gain.setValueAtTime(vol, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + duration);
+    osc.connect(gain); gain.connect(audioCtx.destination);
+    osc.start(); osc.stop(audioCtx.currentTime + duration);
+}
+
+const Sounds = {
+    collect: () => playTone(550, 0.1, 0.1),
+    lose: () => playTone(180, 0.2, 0.2, 'sawtooth'),
+    win: () => {
+        playTone(440, 0.1, 0.1);
+        setTimeout(() => playTone(554, 0.1, 0.1), 100);
+        setTimeout(() => playTone(659, 0.3, 0.1), 200);
+    },
+    clash: () => playTone(100 + Math.random()*50, 0.1, 0.1, 'square')
+};
+
+// --- THREE.JS SETUP ---
+const canvas = document.getElementById('gameCanvas');
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#bae6fd');
+scene.fog = new THREE.Fog('#bae6fd', 25, 75);
+
+const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+camera.position.set(0, 11, 13);
+camera.lookAt(0, 0, -3);
+
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+
+const ambientLight = new THREE.AmbientLight(0xffffff, 0.7);
+scene.add(ambientLight);
+const dirLight = new THREE.DirectionalLight(0xffffff, 0.6);
+dirLight.position.set(5, 15, 5);
+scene.add(dirLight);
+
+// --- MATERIALS & GEOMETRY ---
+const TrackWidth = 12;
+
+// Fix: Da CapsuleGeometry in r128 manchmal Probleme macht, nutzen wir Cylinder + Sphere
+const charBodyGeo = new THREE.CylinderGeometry(0.2, 0.2, 0.5, 8);
+const charCapGeo = new THREE.SphereGeometry(0.2, 8, 8);
+const headGeo = new THREE.SphereGeometry(0.25, 8, 8);
+
+const matBlue = new THREE.MeshLambertMaterial({ color: '#0ea5e9' });
+const matRed = new THREE.MeshLambertMaterial({ color: '#ef4444' });
+const matTrack = new THREE.MeshLambertMaterial({ color: '#ffffff' });
+const matBorder = new THREE.MeshLambertMaterial({ color: '#0369a1' });
+
+function createSplatterTex(color) {
+    const c = document.createElement('canvas'); c.width = 64; c.height = 64;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = color;
+    for(let i=0; i<6; i++) {
+        ctx.beginPath();
+        ctx.arc(32 + (Math.random()-0.5)*20, 32 + (Math.random()-0.5)*20, 8 + Math.random()*12, 0, Math.PI*2);
+        ctx.fill();
+    }
+    return new THREE.CanvasTexture(c);
+}
+const texSplatBlue = createSplatterTex('#0ea5e9');
+const texSplatRed = createSplatterTex('#ef4444');
+
+// --- CLASSES ---
+class Character {
+    constructor(isEnemy = false) {
+        this.group = new THREE.Group();
+        this.isEnemy = isEnemy;
+        const mat = isEnemy ? matRed : matBlue;
+        
+        // Body (Zylinder mit abgerundeten Enden)
+        const body = new THREE.Mesh(charBodyGeo, mat);
+        body.position.y = 0.45;
+        const bottomCap = new THREE.Mesh(charCapGeo, mat);
+        bottomCap.position.y = 0.2;
+        const topCap = new THREE.Mesh(charCapGeo, mat);
+        topCap.position.y = 0.7;
+        
+        const head = new THREE.Mesh(headGeo, mat); 
+        head.position.y = 1.0;
+        
+        this.group.add(body, bottomCap, topCap, head);
+        
+        this.animOffset = Math.random() * Math.PI * 2;
+        this.targetX = 0; this.targetZ = 0;
+        this.slotId = -1;
+        scene.add(this.group);
+    }
+    update(time, lX, lZ) {
+        // Gleitende Laufanimation
+        this.group.position.y = Math.abs(Math.sin(time * 12 + this.animOffset)) * 0.15;
+        this.group.rotation.y = Math.sin(time * 10 + this.animOffset) * 0.1;
+        if (!this.isEnemy) {
+            this.group.position.x += (lX + this.targetX - this.group.position.x) * 0.18;
+            this.group.position.z += (lZ + this.targetZ - this.group.position.z) * 0.18;
+        }
+    }
+    destroy() {
+        const splat = new THREE.Mesh(new THREE.PlaneGeometry(1.2, 1.2), new THREE.MeshBasicMaterial({
+            map: this.isEnemy ? texSplatRed : texSplatBlue, transparent: true, depthWrite: false
+        }));
+        splat.rotation.x = -Math.PI/2; splat.position.copy(this.group.position); splat.position.y = 0.05;
+        scene.add(splat); splatters.push(splat);
+        scene.remove(this.group);
+    }
+}
+
+class Gate {
+    constructor(z, lT, lV, rT, rV) {
+        this.z = z; this.group = new THREE.Group(); this.group.position.z = z; this.hit = false;
+        this.left = this.createSide(lT, lV, -TrackWidth/4);
+        this.right = this.createSide(rT, rV, TrackWidth/4);
+        this.group.add(this.left.mesh, this.right.mesh);
+        scene.add(this.group);
+    }
+    createSide(type, val, x) {
+        const isPos = type === 'add' || type === 'multiply';
+        const canvas = document.createElement('canvas'); canvas.width = 256; canvas.height = 128;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = isPos ? '#0ea5e9' : '#ef4444'; ctx.globalAlpha = 0.7; ctx.fillRect(0,0,256,128);
+        ctx.globalAlpha = 1; ctx.fillStyle = '#fff'; ctx.font = 'bold 60px Nunito'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText((type==='add'?'+':(type==='sub'?'-':'x')) + val, 128, 64);
+        const mesh = new THREE.Mesh(new THREE.PlaneGeometry(TrackWidth/2-0.2, 2.5), new THREE.MeshBasicMaterial({map: new THREE.CanvasTexture(canvas), transparent:true, side: THREE.DoubleSide}));
+        mesh.position.set(x, 1.25, 0);
+        return { mesh, type, val };
+    }
+}
+
+class EnemyCrowd {
+    constructor(z, count) {
+        this.z = z; this.members = []; this.hit = false;
+        for(let i=0; i<count; i++) {
+            const e = new Character(true);
+            const off = getSpiralOffset(i, 0.45);
+            e.group.position.set(off.x, 0, z + off.z);
+            this.members.push(e);
+        }
+    }
+}
+
+// --- LOGIC ---
+let crowd = [], enemies = [], gates = [], splatters = [];
+let isPlaying = false, isClashing = false;
+let currentZ = 0, leaderX = 0, gameSpeed = 0.28, level = 1, endZ = -200;
+
+function getSpiralOffset(i, space = 0.5) {
+    const phi = i * 2.4;
+    const r = Math.sqrt(i) * space;
+    return { x: Math.cos(phi) * r, z: Math.sin(phi) * r };
+}
+
+function addCrowd(n) {
+    for(let i=0; i<n; i++) {
+        const c = new Character();
+        c.group.position.set(leaderX, 0, currentZ);
+        crowd.push(c);
+    }
+    realignCrowd();
+}
+
+function realignCrowd() {
+    crowd.forEach((c, i) => {
+        const off = getSpiralOffset(i, 0.4); 
+        c.targetX = off.x; c.targetZ = off.z;
+        c.slotId = i;
+    });
+    updateUI();
+}
+
+function updateUI() {
+    const b = document.getElementById('count-bubble');
+    if(isPlaying && crowd.length > 0) {
+        b.innerText = crowd.length; b.classList.remove('hidden');
+        const v = new THREE.Vector3(leaderX, 2.5, currentZ).project(camera);
+        b.style.left = `${(v.x*.5+.5)*window.innerWidth}px`;
+        b.style.top = `${(v.y*-.5+.5)*window.innerHeight}px`;
+    } else b.classList.add('hidden');
+}
+
+function generateLevel() {
+    gates.forEach(g => scene.remove(g.group)); gates = [];
+    enemies.forEach(e => e.members.forEach(m => scene.remove(m.group))); enemies = [];
+    splatters.forEach(s => scene.remove(s)); splatters = [];
+    currentZ = 0; leaderX = 0; isClashing = false;
+    endZ = -150 - (level * 50);
+    
+    let z = -40;
+    while(z > endZ + 40) {
+        gates.push(new Gate(z, 'add', 10+Math.floor(Math.random()*20), 'sub', 5+Math.floor(Math.random()*10)));
+        z -= 60;
+    }
+    // Finaler Gegner
+    enemies.push(new EnemyCrowd(endZ, 20 + level * 15));
+    
+    // Environment
+    scene.children.filter(c => c.name === 'env').forEach(c => scene.remove(c));
+    const floor = new THREE.Mesh(new THREE.PlaneGeometry(TrackWidth, 2000), matTrack);
+    floor.rotation.x = -Math.PI/2; floor.position.z = -1000; floor.name = 'env'; scene.add(floor);
+    const bL = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.8, 2000), matBorder);
+    bL.position.set(-TrackWidth/2-0.4, 0.4, -1000); bL.name = 'env'; scene.add(bL);
+    const bR = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.8, 2000), matBorder);
+    bR.position.set(TrackWidth/2+0.4, 0.4, -1000); bR.name = 'env'; scene.add(bR);
+}
+
+function checkCollisions() {
+    // 1. Randberührung
+    for(let i=crowd.length-1; i>=0; i--) {
+        if(Math.abs(crowd[i].group.position.x) > TrackWidth/2) {
+            crowd[i].destroy();
+            crowd.splice(i, 1);
+            realignCrowd();
+            Sounds.lose();
+            if(crowd.length === 0) endGame(false);
+        }
+    }
+
+    // 2. Tore
+    gates.forEach(g => {
+        if(!g.hit && currentZ <= g.z && currentZ > g.z - 2) {
+            g.hit = true;
+            const s = leaderX < 0 ? g.left : g.right;
+            let n = crowd.length;
+            if(s.type === 'add') addCrowd(s.val);
+            else if(s.type === 'sub') {
+                const rem = Math.min(n, s.val);
+                for(let j=0; j<rem; j++) { if(crowd.length > 0) crowd.pop().destroy(); }
+                realignCrowd();
+                Sounds.lose();
+            }
+            else if(s.type === 'multiply') addCrowd(n * (s.val - 1));
+            
+            g.left.mesh.material.opacity = 0.2; g.right.mesh.material.opacity = 0.2;
+            Sounds.collect();
+            if(crowd.length === 0) endGame(false);
+        }
+    });
+
+    // 3. Finaler Clash
+    enemies.forEach(e => {
+        if(!e.hit && currentZ <= e.z + 5) {
+            isClashing = true;
+            if(frameCount % 3 === 0) { 
+                if(crowd.length > 0 && e.members.length > 0) {
+                    const p = crowd.pop(); p.destroy();
+                    const en = e.members.pop(); en.destroy();
+                    Sounds.clash();
+                } else if(e.members.length === 0) {
+                    e.hit = true; isClashing = false;
+                    endGame(true);
+                } else {
+                    endGame(false);
+                }
+                realignCrowd();
+            }
+        }
+    });
+}
+
+let frameCount = 0;
+function animate() {
+    requestAnimationFrame(animate);
+    frameCount++;
+    const t = frameCount * 0.016;
+    if(isPlaying) {
+        if(!isClashing) {
+            currentZ -= gameSpeed;
+            camera.position.z += (currentZ + 12 - camera.position.z) * 0.1;
+            camera.position.x += (leaderX * 0.4 - camera.position.x) * 0.05;
+        }
+        crowd.forEach(c => c.update(t, leaderX, currentZ));
+        enemies.forEach(e => e.members.forEach(m => m.update(t, 0, 0)));
+        checkCollisions();
+        updateUI();
+    }
+    renderer.render(scene, camera);
+}
+
+// --- INPUT ---
+let isDrag = false, prevX = 0;
+const startI = (x) => { if(!isPlaying) return; isDrag = true; prevX = x; if(audioCtx.state === 'suspended') audioCtx.resume(); };
+const moveI = (x) => { if(!isDrag || isClashing) return; leaderX += (x - prevX) * 0.035; prevX = x; leaderX = Math.max(-TrackWidth/2-1.2, Math.min(TrackWidth/2+1.2, leaderX)); };
+window.addEventListener('mousedown', e => startI(e.clientX));
+window.addEventListener('mousemove', e => moveI(e.clientX));
+window.addEventListener('mouseup', () => isDrag = false);
+window.addEventListener('touchstart', e => startI(e.touches[0].clientX), {passive:false});
+window.addEventListener('touchmove', e => { e.preventDefault(); moveI(e.touches[0].clientX); }, {passive:false});
+window.addEventListener('touchend', () => isDrag = false);
+
+// --- STATE ---
+function startGame() {
+    document.querySelectorAll('.screen').forEach(s => s.classList.add('hidden'));
+    document.getElementById('ui-layer').style.pointerEvents = 'none';
+    crowd.forEach(c => scene.remove(c.group)); crowd = [];
+    generateLevel();
+    addCrowd(10);
+    document.getElementById('level-hud').innerText = `LEVEL ${level}`;
+    document.getElementById('level-hud').classList.remove('hidden');
+    isPlaying = true;
+}
+function endGame(win) {
+    isPlaying = false;
+    document.getElementById('level-hud').classList.add('hidden');
+    document.getElementById('count-bubble').classList.add('hidden');
+    document.getElementById('ui-layer').style.pointerEvents = 'auto';
+    setTimeout(() => {
+        if(win) {
+            Sounds.win();
+            document.getElementById('win-text').innerText = `Du hast die Schlacht gewonnen!`;
+            document.getElementById('win-screen').classList.remove('hidden');
+        } else {
+            document.getElementById('game-over-screen').classList.remove('hidden');
+        }
+    }, 500);
+}
+function nextLevel() { level++; gameSpeed += 0.01; startGame(); }
+function resetGame() { level = 1; gameSpeed = 0.28; startGame(); }
+
+window.addEventListener('resize', () => { camera.aspect = window.innerWidth/window.innerHeight; camera.updateProjectionMatrix(); renderer.setSize(window.innerWidth, window.innerHeight); });
+animate();
+</script>
+</body>
+</html>
